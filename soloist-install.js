@@ -50,9 +50,15 @@ function downloadUrl(arch) {
 }
 
 function checkSoloist(binary) {
-    const result = spawnSync(binary, ["--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10000 });
+    const result = spawnSync(binary, ["--help"], {
+        env: { ...process.env, LC_ALL: "C" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10000
+    });
     if (result.error) throw result.error;
-    if (result.status !== 0) throw new Error(`Cannot run Soloist on this host: ${result.stderr}`);
+    if (result.status !== 0) {
+        const error = new Error(`Cannot run Soloist on this host: ${result.stderr}`);
+        if (/GLIBC_2\.38['"]? not found/.test(result.stderr)) error.code = "MISSING_GLIBC_238";
+        throw error;
+    }
     const help = result.stdout + result.stderr;
     for (const flag of ["--audio-device", "--volume-passthrough", "--volume-normalization", "--ws", "--cache-size", "--initial-volume"]) {
         if (!help.includes(flag)) throw new Error(`Soloist does not support ${flag}`);
@@ -60,8 +66,73 @@ function checkSoloist(binary) {
     execFileSync(binary, ["setup-api-key", "--help"], { stdio: "ignore" });
 }
 
+// Use Debian's signed indexes in a temporary APT configuration. Never add
+// Trixie to the host's repositories or install its libc into Bookworm.
+function extractPrivateLibc(runtime) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sss-apt-"));
+    try {
+        const lists = path.join(tmp, "lists");
+        const downloads = path.join(tmp, "downloads");
+        const sources = path.join(tmp, "sources.list");
+        const config = path.join(tmp, "isolated.conf");
+        fs.mkdirSync(path.join(tmp, "empty"));
+        fs.mkdirSync(lists);
+        fs.mkdirSync(downloads);
+        fs.chmodSync(tmp, 0o755);
+        if (process.getuid() === 0) {
+            const uid = Number(execFileSync("id", ["-u", "_apt"], { encoding: "utf8" }).trim());
+            fs.chownSync(downloads, uid, -1);
+        }
+        const deb = "deb [arch=arm64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg]";
+        fs.writeFileSync(sources, [
+            deb + " https://deb.debian.org/debian trixie main",
+            deb + " https://deb.debian.org/debian-security trixie-security main", ""
+        ].join("\n"));
+        fs.writeFileSync(config, `
+Dir::Etc "${tmp}/";
+Dir::Etc::parts "empty";
+Dir::Etc::sourceparts "empty";
+Dir::Etc::preferencesparts "empty";
+Dir::State::lists "${lists}";
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+Acquire::Languages "none";
+Acquire::Retries "3";
+APT::Update::Error-Mode "any";
+`);
+        const opts = { cwd: downloads, env: { ...process.env, APT_CONFIG: config }, stdio: "inherit" };
+        execFileSync("apt-get", ["update"], opts);
+        execFileSync("apt-get", ["download", "libc6:arm64"], opts);
+        const packages = fs.readdirSync(downloads).filter(name => /^libc6_.+_arm64\.deb$/.test(name));
+        if (packages.length !== 1) throw new Error("Expected one signed-repository ARM64 libc6 package");
+        execFileSync("dpkg-deb", ["-x", path.join(downloads, packages[0]), runtime], { stdio: "inherit" });
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+function makeBookwormLauncher(candidate, runtime) {
+    console.log("Soloist needs GLIBC_2.38. Preparing a private Debian Trixie runtime for Soloist only.");
+    extractPrivateLibc(runtime);
+    const lib = path.join(runtime, "usr/lib/aarch64-linux-gnu");
+    const loader = path.join(lib, "ld-linux-aarch64.so.1");
+    const player = path.join(runtime, "soloist");
+    fs.copyFileSync(candidate, player, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(player, 0o755);
+    // Both setup-api-key and the player use this launcher. Do not export a
+    // library path to Node, PipeWire or any other process on the host.
+    const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+    const command = [loader, "--library-path", lib, player].map(quote).join(" ");
+    const launcher = path.join(runtime, "launch");
+    fs.writeFileSync(launcher, '#!/bin/sh\nexec ' + command + ' "$@"\n', { flag: "wx", mode: 0o755 });
+    fs.chmodSync(launcher, 0o755);
+    fs.chmodSync(runtime, 0o755);
+    fs.unlinkSync(candidate);
+    fs.symlinkSync(launcher, candidate);
+}
+
 // Fetch from Spotify on the destination host. Never package a Soloist binary or API key.
-function installSoloist({ update = false, binary = executable } = {}) {
+function installSoloist({ update = false, binary = executable, arch = process.arch, codename } = {}) {
     if (!update && fs.existsSync(binary)) {
         try {
             checkSoloist(binary);
@@ -71,9 +142,11 @@ function installSoloist({ update = false, binary = executable } = {}) {
             console.log(`Replacing incompatible Soloist: ${error.message}`);
         }
     }
-    const url = downloadUrl(process.arch);
+    const url = downloadUrl(arch);
     console.log(`Installing Spotify Soloist from ${url}`);
     const stage = fs.mkdtempSync(path.join(path.dirname(binary), ".soloist-"));
+    const parent = binary === executable ? "/usr/local/lib" : path.dirname(binary);
+    let runtime;
     try {
         const archive = path.join(stage, "soloist.tar.gz");
         const candidate = path.join(stage, "soloist");
@@ -90,10 +163,22 @@ function installSoloist({ update = false, binary = executable } = {}) {
             fs.closeSync(fd);
         }
         fs.chmodSync(candidate, 0o755);
-        checkSoloist(candidate);
+        try {
+            checkSoloist(candidate);
+        } catch (error) {
+            if (arch !== "arm64" || error.code !== "MISSING_GLIBC_238") throw error;
+            const release = codename ?? fs.readFileSync("/etc/os-release", "utf8")
+                .match(/^VERSION_CODENAME=["']?([a-z0-9-]+)/m)?.[1];
+            if (release !== "bookworm") throw error;
+            runtime = fs.mkdtempSync(path.join(parent, ".soloist-runtime-"));
+            makeBookwormLauncher(candidate, runtime);
+            checkSoloist(candidate);
+        }
         execFileSync(candidate, ["--version"], { stdio: "inherit" });
         fs.renameSync(candidate, binary);
+        runtime = undefined;
     } finally {
+        if (runtime) fs.rmSync(runtime, { recursive: true, force: true });
         fs.rmSync(stage, { recursive: true, force: true });
     }
 }
