@@ -4,6 +4,10 @@
   "license": "ISC",
   "private": true,
   "dependencies": {
-    "pad": "^3.3.0"
+    "pad": "^3.3.0",
+    "ws": "^8.23.4"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
   }
 }

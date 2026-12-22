@@ -320,7 +320,8 @@ socketAudio.on('message', function (message, remote) {
 
                 //sourceObj.buffer_size = sourceObj.period_size * 4
 
-                if (volumeOut != sourceObj.volumeOut) {
+                // A first setup at initialVolume still needs to initialize softvol.
+                if (!sourceObjLast || volumeOut != sourceObj.volumeOut) {
                     volumeOut = sourceObj.volumeOut
                     if (settings.alsaVolumeControlName != 'softvol') {
                         volume.set_volume(volumeOut, selectedSource)

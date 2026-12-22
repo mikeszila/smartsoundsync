@@ -3,6 +3,7 @@
 const os = require("os");
 const fs = require("fs");
 const { execSync } = require("child_process");
+const { ensureKey, installSoloist, spotifyUnit } = require("./soloist-install");
 
 const installScriptStartMS = Date.now();
 const originalConsoleLog = console.log.bind(console);
@@ -29,15 +30,8 @@ String.prototype.replaceAll = function (search, replacement) {
     return target.split(search).join(replacement);
 };
 
-// remove existing services
-let stopOnly = false;
-
-process.argv.forEach(function (value, index) {
-    console.log(value);
-    if (value === "--stop") {
-        stopOnly = true;
-    }
-});
+const stopOnly = process.argv.includes("--stop");
+const prepareOnly = process.argv.includes("--prepare");
 
 function execSyncPrint(command) {
     const commandStartMS = Date.now();
@@ -133,34 +127,13 @@ let configFileName = "config.js";
 let configFilePath = configFileDir.concat(configFileName);
 let binLocation = "/usr/local/bin/";
 
-let search = "/lib/systemd/system/";
-let replacer = new RegExp(search, "g");
-
-let existingServices = String(execSync(`find /lib/systemd/system -name 'smartsoundsync*'`));
-existingServices = existingServices.replace(replacer, "");
-existingServices = existingServices.split(/\r?\n/);
-
-existingServices.forEach(function (value, index) {
-    if (value.length > 0) {
-        try {
-            execSyncPrint(`systemctl stop ${value}`);
-        } catch (error) {
-            console.log("Error: could not stop", value, error);
-        }
-
-        try {
-            execSyncPrint(`systemctl disable ${value}`);
-        } catch (error) {
-            console.log("Error: could not disable", value, error);
-        }
-
-        try {
-            execSyncPrint(`rm /lib/systemd/system/${value}`);
-        } catch (error) {
-            console.log("Error: could not remove", value, error);
-        }
+function stopExistingServices() {
+    for (const service of fs.readdirSync("/lib/systemd/system")) {
+        if (!/^smartsoundsync[.a-zA-Z0-9_@-]*\.service$/.test(service)) continue;
+        stopDisableServiceIfExists(service);
+        fs.unlinkSync(`/lib/systemd/system/${service}`);
     }
-});
+}
 
 function writeServiceFile(serviceName, serviceTemplate) {
     console.log(`writing service file ${serviceName}`);
@@ -195,7 +168,6 @@ function execArgumentsParse(execArguments) {
     return execArguments;
 }
 
-let hasSpotify = false;
 let hasAirplay = false;
 let hasSPDIF = false;
 let hasHifiberryDacDSP = false;
@@ -213,28 +185,31 @@ function makeEcasoundConfig() {
     execSyncPrint(`chown -R ${installLocationUser} ${configFileDir}`);
 }
 
-function ensureRustToolchain() {
-    let hasRustup = false;
-
-    try {
-        const rustupVersion = String(execSync(`bash -lc 'command -v rustup && rustup --version'`)).trim();
-        console.log("rustup already installed:", rustupVersion);
-        hasRustup = true;
-    } catch (error) {
-        hasRustup = false;
+function prepareDependencies() {
+    const dependencies = Object.keys(require("./package.json").dependencies);
+    if (dependencies.some(name => !fs.existsSync(`${installLocation}/node_modules/${name}/package.json`))) {
+        if (!fs.existsSync("/usr/bin/npm")) execSyncPrint("apt-get install -y npm");
+        execSyncPrint("npm ci --omit=dev --ignore-scripts --no-audit --no-fund");
     }
+}
 
-    if (!hasRustup) {
-        console.log("Installing rustup and stable Rust toolchain");
-        execSyncPrint(`rm -f /tmp/rustup-init.sh`);
-        execSyncPrint(`wget -q https://sh.rustup.rs -O /tmp/rustup-init.sh`);
-        execSyncPrint(`bash /tmp/rustup-init.sh -y`);
+function prepareSpotify(sources) {
+    if (Number(process.versions.node.split(".")[0]) < 18) throw new Error("Spotify Soloist requires Node.js 18 or newer for SmartSoundSync");
+    const units = new Set();
+    for (const source of sources) {
+        if (source.audioSourceType !== "Spotify") continue;
+        if (!Array.isArray(source.audioSourceClients) || !source.audioSourceClients.length) {
+            throw new Error("A Spotify source must have at least one audioSourceClient");
+        }
+        const { serviceName } = spotifyUnit(installLocation, source);
+        if (units.has(serviceName)) throw new Error("Duplicate Spotify source name: " + source.audioSourceDisplayName);
+        units.add(serviceName);
     }
-
-    execSyncPrint(`bash -lc 'export PATH=/root/.cargo/bin:$PATH; rustup toolchain install stable'`);
-    execSyncPrint(`bash -lc 'export PATH=/root/.cargo/bin:$PATH; rustup default stable'`);
-    execSyncPrint(`bash -lc 'export PATH=/root/.cargo/bin:$PATH; rustc --version'`);
-    execSyncPrint(`bash -lc 'export PATH=/root/.cargo/bin:$PATH; cargo --version'`);
+    const dependencies = ["ca-certificates", "curl", "pipewire", "pipewire-bin", "wireplumber", "dbus-daemon", "avahi-daemon"];
+    const missing = dependencies.filter(name => !packageIsInstalled(name));
+    if (missing.length) execSyncPrint(`apt-get install -y --no-install-recommends ${missing.join(" ")}`);
+    installSoloist({ update: process.argv.includes("--update-soloist") });
+    ensureKey();
 }
 
 function getNtpConfigDetails() {
@@ -413,38 +388,19 @@ function standardizeOnNtpsec() {
     unmaskEnableServiceIfExists("ntpsec");
 }
 
-const librespotRepoZip = "https://github.com/mikeszila/librespot/archive/dev.zip";
-const librespotCommitApi = "https://api.github.com/repos/mikeszila/librespot/commits/dev";
-const librespotCommitFile = `${configFileDir}librespot.commit`;
-const librespotBuildDir = "/tmp/librespot";
-const librespotBin = `${binLocation}/librespot`;
-
-function getLatestLibrespotCommit() {
-    const json = String(execSync(`curl -fsSL ${librespotCommitApi}`));
-    const data = JSON.parse(json);
-    return data.sha;
-}
-
-function getInstalledLibrespotCommit() {
-    if (fs.existsSync(librespotCommitFile)) {
-        return fs.readFileSync(librespotCommitFile, "utf8").trim();
-    }
-
-    return "";
-}
-
-function setInstalledLibrespotCommit(commit) {
-    execSync(`mkdir -p ${configFileDir}`);
-    fs.writeFileSync(librespotCommitFile, `${commit}\n`, "utf8");
-}
-
-if (!stopOnly) {
+if (stopOnly) {
+    stopExistingServices();
+    execSyncPrint("systemctl daemon-reload");
+} else {
+    prepareDependencies();
     if (fs.existsSync("/usr/local/etc/smartsoundsyncconf.js")) {
         console.log("found old style config.  Converting to new style at", configFilePath);
         execSync(`mkdir -p /usr/local/etc/smartsoundsync/`);
         execSync(`mv /usr/local/etc/smartsoundsyncconf.js ${configFilePath}`);
     }
 
+    // The bootstrap can verify a staged release without replacing a running install.
+    if (prepareOnly && !fs.existsSync(configFilePath)) process.exit(0);
     if (fs.existsSync(configFilePath)) {
         console.log("config exists", configFilePath);
     } else {
@@ -458,10 +414,20 @@ if (!stopOnly) {
     }
 
     let settings = require(configFilePath);
+    for (const source of settings.sources || []) {
+        const clients = source.audioSourceClients;
+        if (!source.audioSourceDisplayName && clients?.length) {
+            source.audioSourceDisplayName = clients.length === 1 ? clients[0] : clients.map(c => c.slice(0, 3)).join("");
+        }
+    }
+    if (settings.sources && settings.sources.some(source => source.audioSourceType === "Spotify")) {
+        prepareSpotify(settings.sources);
+    }
+    if (prepareOnly) process.exit(0);
+
     let ntpConfigDetails = getNtpConfigDetails();
 
     let dependencies = [];
-    let dependenciesSpotify = ["build-essential"];
 
     let dependenciesshairport = [
         "build-essential",
@@ -478,6 +444,7 @@ if (!stopOnly) {
     ];
 
     let dependenciessink = [
+        "build-essential",
         "alsa-utils",
         "alsa-tools",
         "libasound2-plugins",
@@ -490,6 +457,7 @@ if (!stopOnly) {
     ];
 
     let dependenciesspdif = [
+        "build-essential",
         "evtest",
         "libasound2-dev"
     ];
@@ -508,10 +476,6 @@ if (!stopOnly) {
 
     if (settings.sources) {
         settings.sources.forEach(function (value, index) {
-            if (value.audioSourceType === "Spotify") {
-                hasSpotify = true;
-            }
-
             if (value.audioSourceType === "Airplay") {
                 hasAirplay = true;
             }
@@ -528,10 +492,6 @@ if (!stopOnly) {
 
     if (hasAirplay) {
         dependencies = dependencies.concat(dependenciesshairport);
-    }
-
-    if (hasSpotify) {
-        dependencies = dependencies.concat(dependenciesSpotify);
     }
 
     if (hasSPDIF) {
@@ -610,45 +570,6 @@ if (!stopOnly) {
             execSyncPrint(`cd ${rtPluginsBuildDir}/build && cmake ..`);
             execSyncPrint(`cd ${rtPluginsBuildDir}/build && make`);
             execSyncPrint(`cd ${rtPluginsBuildDir}/build && make install`);
-        }
-    }
-
-    if (hasSpotify) {
-        ensureRustToolchain();
-
-        const latestCommit = getLatestLibrespotCommit();
-        const installedCommit = getInstalledLibrespotCommit();
-
-        if (fs.existsSync(librespotBin) && installedCommit === latestCommit) {
-            console.log(`librespot already built at ${latestCommit}, skipping`);
-        } else {
-            console.log(`compiling librespot ${latestCommit}`);
-
-            try {
-                execSync(`rm -rf ${librespotBuildDir}`);
-            } catch (error) {
-            }
-
-            try {
-                execSync(`rm -rf /tmp/librespot-new`);
-            } catch (error) {
-            }
-
-            try {
-                execSync(`rm -f /tmp/librespot.zip`);
-            } catch (error) {
-            }
-
-            execSyncPrint(`cd /tmp/ && wget -q ${librespotRepoZip} -O ./librespot.zip`);
-            execSyncPrint(`cd /tmp/ && unzip -o librespot.zip -d librespot-new`);
-            execSyncPrint(`cd /tmp/ && cp -v -a librespot-new/librespot-dev/. librespot`);
-            execSyncPrint(`cd /tmp/ && rm -f librespot.zip`);
-            execSyncPrint(`cd /tmp/ && rm -rf librespot-new`);
-            execSyncPrint(`bash -lc 'export PATH=/root/.cargo/bin:$PATH; cd /tmp/librespot && cargo build --locked --no-default-features --features "rustls-tls-native-roots with-libmdns alsa-backend" --release'`);
-
-            execSyncPrint(`cp /tmp/librespot/target/release/librespot ${binLocation}/librespot`);
-
-            setInstalledLibrespotCommit(latestCommit);
         }
     }
 
@@ -762,6 +683,8 @@ if (!stopOnly) {
             execSyncPrint("dsptoolkit write-reg 0xF21C 0x6C40");
         }
     }
+
+    stopExistingServices();
 
     let serviceName = "";
     let serviceTemplate = "";
@@ -894,17 +817,6 @@ WantedBy=multi-user.target
         settings.sources.forEach(function (value, index) {
             let sourceSettings = value;
 
-            if (!sourceSettings.audioSourceDisplayName && sourceSettings.audioSourceClients) {
-                if (sourceSettings.audioSourceClients.length > 1) {
-                    sourceSettings.audioSourceDisplayName = "";
-                    sourceSettings.audioSourceClients.forEach(function (value2, index2) {
-                        sourceSettings.audioSourceDisplayName = sourceSettings.audioSourceDisplayName.concat(value2.slice(0, 3));
-                    });
-                } else {
-                    sourceSettings.audioSourceDisplayName = sourceSettings.audioSourceClients[0];
-                }
-            }
-
             if (sourceSettings.audioSourceType === "SPDIF") {
                 serviceTemplate = `[Unit]
 Description=${sourceSettings.audioSourceDisplayName} SPDIF to UDP
@@ -930,27 +842,9 @@ WantedBy=multi-user.target
             }
 
             if (sourceSettings.audioSourceType === "Spotify") {
-                serviceTemplate = `[Unit]
-Description=${sourceSettings.audioSourceDisplayName} Pipe Librespot to UDP
-After=network-online.target sound.target avahi-daemon.service
-Requires=network-online.target avahi-daemon.service
-
-[Service]
-Type=simple
-WorkingDirectory=${installLocation}
-ExecStart=/usr/bin/node ${installLocation}/pipelibrespottoudp.js "${execArgumentsParse(sourceSettings)}" 
-TimeoutStopSec=5
-
-Restart=always
-RestartSec=5s
-
-[Install]
-WantedBy=multi-user.target
-`;
-                serviceName = `smartsoundsyncspotify${sourceSettings.audioSourceDisplayName}.service`;
-
-                writeServiceFile(serviceName, serviceTemplate);
-                servicesToStart.push(serviceName);
+                const unit = spotifyUnit(installLocation, sourceSettings);
+                writeServiceFile(unit.serviceName, unit.serviceTemplate);
+                servicesToStart.push(unit.serviceName);
             }
 
             if (sourceSettings.audioSourceType === "Airplay") {

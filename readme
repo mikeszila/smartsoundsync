@@ -17,11 +17,74 @@ KitLivFamSun
 Upstairs
 All
 
-An instance of Librespot or Shairport-Sync is run for each item listed above, waiting for you to select it from your Spotify or Airplay device.  Each source is hardcoded to playback to a specific sink or group of sinks which is indicated by the name of the source.  A central controller and priority system determines which source each sink will connect to for playback should there be multiple sources trying to playback to a sink.  Each single sink runs 100% on that Smartsoundsync instance so it is self sufficient.  Multiroom sources can be configured to run on any instance of Smartsoundsync, though it is reccomended to pick an instance physically connected to your network to prevent Multiroom packets from having to traverse your wireless network twice, even if that means adding a cheap computer such as a Raspberry Pi at your network router solely for this purpose.
+An instance of Spotify Soloist or Shairport-Sync is run for each item listed above, waiting for you to select it from your Spotify or Airplay device.  Each source is hardcoded to playback to a specific sink or group of sinks which is indicated by the name of the source.  A central controller and priority system determines which source each sink will connect to for playback should there be multiple sources trying to playback to a sink.  Each single sink runs 100% on that Smartsoundsync instance so it is self sufficient.  Multiroom sources can be configured to run on any instance of Smartsoundsync, though it is reccomended to pick an instance physically connected to your network to prevent Multiroom packets from having to traverse your wireless network twice, even if that means adding a cheap computer such as a Raspberry Pi at your network router solely for this purpose.
 
 Hardware capture is also provided for with Smartsoundsync.  Currently I use this with a Hifiberry Dac+DSP card to capture SPDIF audio from my TV.  SPDIF playback is given the highest priority in my configuration, so if I'm listening to multiroom audio and the kids turn on the TV for example, the audio of that Smartsoundsync sink automatically switches to the TV.  You do not have to be so kind in your configuration, it is possible to set SPDIF to any priority you want.  For volume control Smartsoundsync uses lirc to capture and use the existing volume control buttons on your TV remote.  Smartsoundsync will automatically install lirc for this purpose.  Configuration of lirc for your specific system, infrared sensor connection method, and TV remote model is left to the user.  SPDIF source does not currently support selection of differnt groups of sinks, mostly because I don't need it, though any sink including multiroom groups can be hardcoded to the SPDIF source.  I could modify Smartsoundsync to allow assignment of an unused button on your TV remote to scroll through a pre-configured list of playback sinks if desired.
 
 The components which make up Smartsoundsync are modular for greater flexibility in it's configuration.  The current components are SourceSpotify, SourceAirplay, SourceSPDIF, Controller, and Sink.  A Sink instance can be run on one computer for the left speaker and on another for the right and they will remain in sync.  A SourceSPDIF instance can be installed behind a TV to capture SPDIF TV audio and transmit it to a Controller and Sink instance running in your stereo cabinet.  An instance can run stand alone or connect to another instance configured to be a multiroom server.  
+
+Spotify on a headless server
+
+  Keep existing audioSourceType: 'Spotify' entries in /usr/local/etc/smartsoundsync/config.js.
+  The installer creates one Spotify Connect player per configured room or group.
+  Each player has a private PipeWire graph, identity, cache and loopback control socket.
+  Its virtual output feeds SmartSoundSync as 44,100 Hz stereo S16_LE PCM. The controller,
+  UDP packet layout, ecasound and ALSA playback format stay the same.
+
+  On a host with Spotify sources, use Node.js 18 or later and a current Debian-based
+  system with systemd. Spotify tests its ARM64 build on Raspberry Pi OS Trixie.
+  The installer checks that the official executable runs on the target machine.
+  It downloads Soloist directly from Spotify and leaves the old librespot cache
+  and binary alone. An existing Spotify Connect pairing must be made again.
+
+  1. Sign in with Premium at https://developer.spotify.com/dashboard/soloist
+     and generate a personal Soloist API key. Keep it out of config.js, Git,
+     command lines, environment files and chat.
+  2. From an interactive terminal on the server, deploy the develop branch after
+     pushing the changes to GitHub. This restarts the SmartSoundSync services.
+
+     sudo echo && cd && wget https://raw.githubusercontent.com/mikeszila/smartsoundsync/develop/install-develop.sh -O - | sudo /bin/bash
+
+     Paste the key at the hidden prompt. The installer stores it in
+     /etc/smartsoundsync/soloist.key (root, mode 0600). systemd passes a private
+     copy to each Spotify service. Soloist saves the key and pairing in each
+     private state directory. For unattended setup, provision the same single-line
+     key file first. A host without Spotify sources needs no key.
+  3. On the same LAN, open Spotify, choose Kitchen or another configured source
+     from the device picker and start at low volume. The API key enables Soloist.
+     Listeners use their own Spotify app and can have Free or Premium accounts.
+     They do not need the server key.
+
+  Verify Kitchen on the server
+
+     systemctl status smartsoundsyncspotifyKitchen.service --no-pager
+     journalctl -u smartsoundsyncspotifyKitchen.service -f
+
+  Look for 'Soloist control connected' and 'Spotify Kitchen active'. Verify both
+  channels, volume, mute and resume. Pausing for five seconds releases the sinks.
+  Transferring playback to another device releases the old source immediately.
+  Check a group with two receivers for synchronization. The startup volume cap
+  of -20 dB remains until a nonzero volume at or below that level is requested.
+
+  To test conversion without Spotify credentials or speakers, run this on an
+  installed Linux host as an ordinary user. The test feeds a float stereo tone
+  to a private virtual sink and checks the resulting signed 16-bit samples.
+
+     cd /usr/local/lib/smartsoundsync
+     SSS_TEST_PIPEWIRE=1 dbus-run-session -- node test/soloist-pipewire.test.js
+
+  Each player uses its own processes and up to 256 MB of audio cache by default.
+  Set soloistCacheMB on a Spotify source to change it (100 or more, 0 for unlimited).
+  With many groups, check available memory and disk space on the server.
+
+  To replace a revoked key, stop the Spotify services, replace the protected file,
+  then restart the services. Keep the state and cache directories private.
+  If the Soloist build expires (exit 10), refresh it from the installed directory.
+
+     cd /usr/local/lib/smartsoundsync && sudo node install-setup.js --update-soloist
+
+  Upstream instructions and supported architectures
+  https://developer.spotify.com/personal/documentation/soloist/tutorials/getting-started
 
 Installation:
 
